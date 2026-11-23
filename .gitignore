@@ -1,0 +1,26 @@
+﻿# Python & Virtual Environments
+venv/
+**/venv/
+.venv/
+**/__pycache__/
+__pycache__/
+*.py[cod]
+*.egg-info/
+debug_output/
+
+# Frontend Dependencies & Builds
+ecg-frontend/node_modules/
+**/node_modules/
+ecg-frontend/dist/
+**/dist/
+
+# Temporary Debug Outputs & OS Files
+unet_direct_output.png
+*.png.bak
+.DS_Store
+Thumbs.db
+.env
+
+# Large Models (>100MB)
+*.onnx
+ecg_model.onnx
