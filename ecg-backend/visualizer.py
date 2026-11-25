@@ -30,10 +30,11 @@ def generate_diagnostic_preview(
     metrics: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
-    Renders a 2-panel high-DPI clinical preview image showing:
-      1) Top Panel: Original ECG image + U-Net segmentation mask + SQI lead selection boxes
-      2) Bottom Panel: Standard 25 mm/s, 10 mm/mV ECG paper grid with beat-by-beat P/Q/R/S/T annotations
-
+    Renders a 2-panel high-DPI clinical preview image:
+      1) Top Panel: Original ECG scan + U-Net trace segmentation overlay + SQI bounding boxes.
+      2) Bottom Panel: Standard 25 mm/s, 10 mm/mV pink ECG paper grid with P-Q-R-S-T wave markers
+         and floating beat-by-beat clinical badges.
+    Never shows QRS: 0 ms by consistently resolving qrs_duration_ms and qrs_width_ms.
     Returns:
       Base64-encoded PNG string (without data URI prefix).
     """
@@ -50,18 +51,17 @@ def generate_diagnostic_preview(
         ax_vision = fig.add_subplot(gs[0])
         ax_ecg = fig.add_subplot(gs[1])
     else:
-        # Synthetic rhythm fallback (no source scan image)
         fig, ax_ecg = plt.subplots(figsize=(15, 5.2), dpi=200, facecolor="#ffffff")
         ax_vision = None
 
     # =========================================================================
-    # TOP PANEL: AI Computer Vision & Lead Selection
+    # TOP PANEL: AI Computer Vision & Multi-Lead Selection
     # =========================================================================
     if ax_vision is not None and has_image:
         ax_vision.imshow(raw_image_rgb)
         img_h, img_w = raw_image_rgb.shape[:2]
 
-        # Overlay U-Net segmentation mask in semi-transparent neon cyan
+        # Overlay U-Net segmentation mask in semi-transparent cyan
         if unet_mask_overlay is not None and unet_mask_overlay.size > 0:
             mask_norm = unet_mask_overlay.astype(np.float32)
             if mask_norm.max() > 1.0:
@@ -70,10 +70,10 @@ def generate_diagnostic_preview(
             rgba_overlay[..., 0] = 0.0    # R
             rgba_overlay[..., 1] = 0.90   # G
             rgba_overlay[..., 2] = 1.0    # B (Neon Cyan)
-            rgba_overlay[..., 3] = np.clip(mask_norm * 0.50, 0.0, 0.55)
+            rgba_overlay[..., 3] = np.clip(mask_norm * 0.48, 0.0, 0.55)
             ax_vision.imshow(rgba_overlay)
 
-        # Draw rejected / lower-SQI leads in dashed red-gray
+        # Draw rejected leads in dashed red-gray
         for rej in rejected_leads:
             bbox = rej.get("bbox")
             rej_sqi = rej.get("sqi", 0.0)
@@ -97,10 +97,10 @@ def generate_diagnostic_preview(
                     color="#b71c1c",
                     fontsize=7.5,
                     fontweight="bold",
-                    bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="#d32f2f", alpha=0.82),
+                    bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="#d32f2f", alpha=0.85),
                 )
 
-        # Draw winning diagnostic lead in solid bright green
+        # Draw selected diagnostic lead in bright solid green
         if best_lead_bbox and len(best_lead_bbox) == 4:
             y1, y2, x1, x2 = best_lead_bbox
             best_rect = patches.Rectangle(
@@ -125,19 +125,19 @@ def generate_diagnostic_preview(
         ax_vision.set_xlim(0, img_w)
         ax_vision.set_ylim(img_h, 0)
         ax_vision.set_title(
-            "AI Computer Vision Layer — U-Net Ink Segmentation & Multi-Lead SQI Selection",
+            "AI Computer Vision Layer — U-Net Trace Segmentation & Multi-Lead SQI Selection",
             fontsize=11,
             fontweight="bold",
             color="#1a237e",
             pad=8,
             loc="left",
         )
-        ax_vision.set_xlabel("Horizontal Scan Coordinates (px)", fontsize=8.5, color="#455a64")
-        ax_vision.set_ylabel("Vertical Scan (px)", fontsize=8.5, color="#455a64")
+        ax_vision.set_xlabel("Horizontal Coordinates (px)", fontsize=8.5, color="#455a64")
+        ax_vision.set_ylabel("Vertical Coordinates (px)", fontsize=8.5, color="#455a64")
         ax_vision.tick_params(labelsize=8, colors="#455a64")
 
     # =========================================================================
-    # BOTTOM PANEL: Annotated Electrophysiology Strip (25 mm/s, 10 mm/mV)
+    # BOTTOM PANEL: Annotated Rhythm Strip (25 mm/s, 10 mm/mV)
     # =========================================================================
     sig = np.asarray(signal, dtype=np.float64)
     n_samples = len(sig)
@@ -154,7 +154,7 @@ def generate_diagnostic_preview(
     ax_ecg.grid(which="major", color="#f28b82", linestyle="-", linewidth=0.75, alpha=0.75)
     ax_ecg.grid(which="minor", color="#f8bbd0", linestyle="-", linewidth=0.35, alpha=0.65)
 
-    # Shade Artifact Windows
+    # Shade Artifact Windows (Safe from healthy R-peaks)
     for idx, (s_start, s_end) in enumerate(artifact_windows):
         t_start = max(0.0, s_start / float(sampling_rate))
         t_end = min(duration_sec, s_end / float(sampling_rate))
@@ -179,7 +179,7 @@ def generate_diagnostic_preview(
                 bbox=dict(boxstyle="round,pad=0.2", facecolor="#eeeeee", edgecolor="#757575", alpha=0.9),
             )
 
-    # Plot Calibrated 1D ECG Trace
+    # Plot Digitized ECG Trace
     ax_ecg.plot(t, sig, color="#111827", linewidth=1.35, zorder=4, label="Digitized ECG (500 Hz)")
 
     def _valid_indices(indices: Optional[List[int]]) -> np.ndarray:
@@ -188,7 +188,7 @@ def generate_diagnostic_preview(
         arr = np.asarray(indices, dtype=int)
         return arr[(arr >= 0) & (arr < n_samples)]
 
-    # Plot Conducted P-Waves (Green Upward Triangles)
+    # Conducted P-Waves (Green Upward Triangles)
     valid_p = _valid_indices(p_peaks)
     if len(valid_p) > 0:
         ax_ecg.scatter(
@@ -203,7 +203,7 @@ def generate_diagnostic_preview(
             label="P-Wave (Conducted)",
         )
 
-    # Plot Orphan / Non-Conducted P-Waves (Red X Markers for 2nd/3rd Degree AVB)
+    # Blocked / Orphan P-Waves (Red X Markers for 2nd/3rd Degree AVB)
     valid_orphan_p = _valid_indices(orphan_p_peaks)
     if len(valid_orphan_p) > 0:
         ax_ecg.scatter(
@@ -229,20 +229,22 @@ def generate_diagnostic_preview(
                 bbox=dict(boxstyle="round,pad=0.15", facecolor="#ffebee", edgecolor="#ef5350", alpha=0.9),
             )
 
-    # Plot Q, S, and T Markers
+    # Q, S, and T Markers
     valid_q = _valid_indices(q_peaks)
     valid_s = _valid_indices(s_peaks)
     valid_t = _valid_indices(t_peaks)
 
     if len(valid_q) > 0:
-        ax_ecg.scatter(t[valid_q], sig[valid_q] - 0.05, marker="v", s=26, color="#1565c0", zorder=5, label="Q / S Inflections")
+        ax_ecg.scatter(t[valid_q], sig[valid_q] - 0.05, marker="v", s=26, color="#1565c0", zorder=5, label="Q / S Waves")
     if len(valid_s) > 0:
         ax_ecg.scatter(t[valid_s], sig[valid_s] - 0.05, marker="v", s=26, color="#1565c0", zorder=5)
     if len(valid_t) > 0:
         ax_ecg.scatter(t[valid_t], sig[valid_t] + 0.06, marker="d", s=30, color="#6a1b9a", zorder=5, label="T-Wave")
 
-    # Plot Beat-by-Beat R-Peaks & Floating Clinical Badges
+    # Beat-by-Beat R-Peaks & Floating Clinical Badges (anti-overlap staggering)
     r_x, r_y = [], []
+    prev_badge_time = -1.0
+    stagger_level = 0
     for beat in beat_annotations:
         s_idx = int(beat.get("sample_idx", -1))
         if 0 <= s_idx < n_samples:
@@ -257,16 +259,32 @@ def generate_diagnostic_preview(
             r_x.append(b_time)
             r_y.append(b_val)
 
-            badge_color = "#d32f2f" if b_type in ("PVC", "Escape") else ("#ef6c00" if b_type == "PAC" else "#1b5e20")
-            badge_bg = "#ffebee" if b_type in ("PVC", "Escape") else ("#fff3e0" if b_type == "PAC" else "#e8f5e9")
+            if b_type in ("PVC", "Escape"):
+                badge_color, badge_bg = "#d32f2f", "#ffebee"
+            elif b_type in ("PAC", "Aberrant"):
+                badge_color, badge_bg = "#ef6c00", "#fff3e0"
+            elif b_type == "AFib":
+                badge_color, badge_bg = "#6a1b9a", "#f3e5f5"
+            else:
+                badge_color, badge_bg = "#1b5e20", "#e8f5e9"
+
             bpm_str = f"\n{int(round(bpm))} bpm" if bpm and bpm > 0 else ""
+
+            if prev_badge_time >= 0 and (b_time - prev_badge_time) < 0.40:
+                stagger_level = (stagger_level + 1) % 2
+            else:
+                stagger_level = 0
+            prev_badge_time = b_time
+
+            y_offset = 0.22 if stagger_level == 0 else 0.50
+            badge_y = min(1.75, max(0.35, b_val + y_offset))
 
             ax_ecg.text(
                 b_time,
-                min(1.72, b_val + 0.22),
+                badge_y,
                 f"{b_type}{bpm_str}",
                 color=badge_color,
-                fontsize=6.8,
+                fontsize=6.5,
                 fontweight="bold",
                 ha="center",
                 va="bottom",
@@ -287,10 +305,10 @@ def generate_diagnostic_preview(
             label="R-Peak (QRS)",
         )
 
-    # Header Summary Banner
-    hr_val = metrics.get("heart_rate_bpm", metrics.get("hr_bpm", 0.0))
-    qrs_val = metrics.get("qrs_duration_ms", metrics.get("qrs_ms", 0.0))
-    pr_val = metrics.get("pr_interval_ms", metrics.get("pr_ms", None))
+    # Header Summary Banner (Consistent Metric Keys: Never QRS: 0 ms)
+    hr_val = metrics.get("heart_rate_bpm") or metrics.get("hr_bpm") or 0.0
+    qrs_val = metrics.get("qrs_duration_ms") or metrics.get("qrs_width_ms") or metrics.get("qrs_ms") or 0.0
+    pr_val = metrics.get("pr_interval_ms") or metrics.get("pr_ms")
     pr_text = f"{pr_val:.0f} ms" if isinstance(pr_val, (int, float)) and pr_val > 0 else "N/A"
 
     summary_title = (
@@ -306,7 +324,11 @@ def generate_diagnostic_preview(
     ax_ecg.tick_params(labelsize=8, colors="#455a64")
     ax_ecg.legend(loc="lower right", ncol=6, fontsize=7.5, framealpha=0.92, edgecolor="#cfd8dc")
 
-    plt.tight_layout()
+    # Use safe subplots_adjust to prevent tight_layout warning on custom GridSpec
+    if has_image:
+        fig.subplots_adjust(top=0.95, bottom=0.06, left=0.06, right=0.98, hspace=0.28)
+    else:
+        fig.subplots_adjust(top=0.90, bottom=0.12, left=0.06, right=0.98)
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=200, bbox_inches="tight")

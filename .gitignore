@@ -16,10 +16,17 @@ ecg-frontend/dist/
 
 # Temporary Debug Outputs & OS Files
 unet_direct_output.png
+debug_user_ecg_plot.png
+debug_user_mask.png
+user_ecg_annotated.png
 *.png.bak
 .DS_Store
 Thumbs.db
 .env
+
+# PhysioNet Local Cache
+ecg-backend/physionet_cache/
+*.npz
 
 # Large Models (>100MB)
 *.onnx

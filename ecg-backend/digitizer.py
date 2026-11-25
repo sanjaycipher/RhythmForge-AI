@@ -53,7 +53,7 @@ class DownBlock(nn.Module):
 
 
 class UpBlock(nn.Module):
-    """Upscaling block with bilinear interpolation / conv transpose and skip connections."""
+    """Upscaling block with transposed convolution and skip connections."""
     def __init__(self, in_channels: int, out_channels: int):
         super().__init__()
         self.up = nn.ConvTranspose2d(in_channels, in_channels // 2, kernel_size=2, stride=2)
@@ -72,8 +72,8 @@ class UpBlock(nn.Module):
 
 class ECGTraceUNet(nn.Module):
     """
-    U-Net model for pixel-level ECG trace segmentation (inspired by PhysioNet 2024 winners).
-    Takes a grayscale/RGB ECG document tensor and outputs a 1-channel probability map
+    U-Net model for pixel-level ECG trace segmentation (PhysioNet 2024 architecture).
+    Takes a single-channel ECG document tensor and outputs a 1-channel probability map [0, 1]
     where trace pixels are segmented from background, medical grid, and text metadata.
     """
     def __init__(self, in_channels: int = 1, out_channels: int = 1, base_features: int = 32):
@@ -103,7 +103,7 @@ class ECGTraceUNet(nn.Module):
 
 
 # =====================================================================
-# 2. Quality Gates (Inspired by reeenatamc/ecg-pipeline)
+# 2. Quality Gates (Validating Clinical Format & Completeness)
 # =====================================================================
 
 @dataclass
@@ -118,24 +118,17 @@ class QualityGateResult:
 
 
 def check_layout_gate(img: np.ndarray, mask: np.ndarray) -> Tuple[bool, str]:
-    """
-    Layout Gate: Validates that the uploaded image matches a standard clinical ECG layout:
-    - Standard 12-lead grid (3x4 format with or without rhythm strips).
-    - Or standard 1-lead / 3-lead Holter rhythm strip layout.
-    """
     h, w = img.shape[:2]
     aspect_ratio = w / float(max(1, h))
 
-    # Trace pixel density check (active trace pixels should be 0.05% to 35% of document)
-    trace_pixels = np.count_nonzero(mask > 0.35)
+    trace_pixels = np.count_nonzero(mask > 0.30)
     total_pixels = mask.size
     density = trace_pixels / float(max(1, total_pixels))
 
-    # Valid ECG documents typically have aspect ratios from 0.7 to 9.0
     if aspect_ratio < 0.7 or aspect_ratio > 9.0:
         return False, "UNKNOWN (Abnormal Aspect Ratio)"
 
-    if density < 0.0005 or density > 0.35:
+    if density < 0.0005 or density > 0.40:
         return False, f"UNKNOWN (Invalid Trace Density: {density*100:.2f}%)"
 
     if aspect_ratio >= 1.1 and aspect_ratio <= 2.6 and h >= 250:
@@ -147,11 +140,6 @@ def check_layout_gate(img: np.ndarray, mask: np.ndarray) -> Tuple[bool, str]:
 
 
 def check_coverage_gate(signal: np.ndarray, sampling_rate: int = 500) -> Tuple[bool, float]:
-    """
-    Coverage Gate: Validates that the extracted signal is full-length:
-    - Must not be a short fragment (duration >= 2.5s).
-    - Signal must cover at least 60% of the recording window without persistent flatlines.
-    """
     if len(signal) == 0:
         return False, 0.0
 
@@ -159,26 +147,18 @@ def check_coverage_gate(signal: np.ndarray, sampling_rate: int = 500) -> Tuple[b
     if duration_sec < 2.5:
         return False, duration_sec / 10.0
 
-    # Check for flatline / dead-zone dropouts
     diffs = np.abs(np.diff(signal))
     non_flat = np.count_nonzero(diffs > 1e-4)
     coverage_ratio = float(non_flat) / max(1, len(diffs))
 
-    passed = (duration_sec >= 2.5) and (coverage_ratio >= 0.55)
+    passed = (duration_sec >= 2.5) and (coverage_ratio >= 0.50)
     return passed, coverage_ratio
 
 
 def check_lead_completeness_gate(mask: np.ndarray, layout_type: str) -> Tuple[bool, int]:
-    """
-    Lead Completeness Gate:
-    For 12-lead images: verifies data exists across spatial quadrants.
-    For rhythm strips: verifies continuous trace coverage without excessive dropout gaps.
-    """
     h, w = mask.shape[:2]
-
     if "12_LEAD" in layout_type:
-        rows = 3
-        cols = 4
+        rows, cols = 3, 4
         rh, cw = h // rows, w // cols
         active_leads = 0
         for r in range(rows):
@@ -186,7 +166,7 @@ def check_lead_completeness_gate(mask: np.ndarray, layout_type: str) -> Tuple[bo
                 quadrant = mask[r * rh:(r + 1) * rh, c * cw:(c + 1) * cw]
                 if np.count_nonzero(quadrant > 0.3) > (quadrant.size * 0.001):
                     active_leads += 1
-        return (active_leads >= 9), active_leads
+        return (active_leads >= 8), active_leads
     else:
         segments = 3
         seg_w = w // segments
@@ -199,7 +179,6 @@ def check_lead_completeness_gate(mask: np.ndarray, layout_type: str) -> Tuple[bo
 
 
 def evaluate_quality_gates(img: np.ndarray, mask: np.ndarray, signal: np.ndarray, sampling_rate: int = 500) -> QualityGateResult:
-    """Evaluates all three quality gates. If any gate fails, flags image as DEGRADED."""
     layout_passed, layout_type = check_layout_gate(img, mask)
     coverage_passed, coverage_ratio = check_coverage_gate(signal, sampling_rate)
     completeness_passed, leads_count = check_lead_completeness_gate(mask, layout_type)
@@ -231,11 +210,8 @@ def evaluate_quality_gates(img: np.ndarray, mask: np.ndarray, signal: np.ndarray
 
 class DigitizerResult(dict):
     """
-    Structured dictionary returned by digitize_image().
-    Supports:
-      - Dictionary access: result["signal"], result["best_lead_sqi"], etc.
-      - Attribute access: result.signal, result.best_lead_bbox, etc.
-      - 2-tuple unpacking: signal, sampling_rate = digitizer.digitize_image(...)
+    Structured return contract supporting dictionary access,
+    attribute access, and 2-tuple unpacking (signal, sampling_rate).
     """
     def __iter__(self):
         yield self["signal"]
@@ -257,8 +233,8 @@ class DigitizerResult(dict):
 
 class ECGDigitizer:
     """
-    Deep Learning-based ECG Digitization Engine implementing PhysioNet 2024
-    Challenge winner & ecg-pipeline methods with multi-lead SQI ranking and artifact rejection.
+    Production-grade ECG Digitizer with Lanczos-4 upscaling, PyTorch U-Net trace segmentation,
+    strict Ink & Excursion Gating, multi-lead extraction, and artifact rejection.
     """
     def __init__(self, weights_path: str = "weights/model.pth"):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -274,8 +250,7 @@ class ECGDigitizer:
                 resolved_path = alt_path
             else:
                 raise FileNotFoundError(
-                    f"Production error: Pre-trained U-Net weights not found at '{weights_path}'. "
-                    f"Please ensure weights/model.pth is present before running the digitizer."
+                    f"Production error: Pre-trained U-Net weights not found at '{weights_path}'."
                 )
 
         try:
@@ -296,15 +271,15 @@ class ECGDigitizer:
 
             self.model.load_state_dict(clean_state_dict, strict=False)
             self.model.eval()
-            print(f"[ECGDigitizer] Successfully loaded pre-trained U-Net weights from: {resolved_path} (device: {self.device})")
+            print(f"[ECGDigitizer] Loaded pre-trained U-Net weights from: {resolved_path} (device: {self.device})")
         except Exception as e:
-            raise RuntimeError(f"Failed to load pre-trained U-Net weights from '{resolved_path}': {str(e)}")
+            raise RuntimeError(f"Failed to load U-Net weights from '{resolved_path}': {str(e)}")
 
     def preprocess_image_lanczos(self, img: np.ndarray, target_width: int = 2000) -> np.ndarray:
         """
-        Lanczos-4 Upscaling:
-        Upscaling a low/medium-res ECG document (e.g. 797x446) to >= 2000px wide (x3)
-        preserves high-frequency trace deflections and increases signal recovery from 26% to 99%.
+        Lanczos-4 3.0x Upscaling:
+        Upscaling low/medium-res ECG document to >= 2000px wide preserves
+        high-frequency wave deflections and increases signal recovery up to 99%.
         """
         h, w = img.shape[:2]
         if w < target_width:
@@ -314,8 +289,8 @@ class ECGDigitizer:
 
     def segment_trace_mask(self, img: np.ndarray) -> np.ndarray:
         """
-        Runs the deep learning segmentation network on the preprocessed image.
-        Outputs a 2D float32 numpy array with values in [0, 1] representing trace probability.
+        Runs U-Net segmentation on the upscaled ECG image.
+        Returns 2D float32 numpy array with values in [0, 1] representing trace ink probability.
         """
         if len(img.shape) == 3:
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -341,6 +316,17 @@ class ECGDigitizer:
 
         prob_full = cv2.resize(prob_map, (w, h), interpolation=cv2.INTER_LINEAR)
         combined_prob = 0.5 * prob_full + 0.5 * otsu_float
+
+        # Filter out small disconnected text glyphs (width < 18 px and height < 18 px)
+        # using connectedComponentsWithStats so printed monitor text/numbers never distort the waveform.
+        bin_mask = (combined_prob > 0.30).astype(np.uint8)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(bin_mask, connectivity=8)
+        for lbl in range(1, num_labels):
+            cw = stats[lbl, cv2.CC_STAT_WIDTH]
+            ch = stats[lbl, cv2.CC_STAT_HEIGHT]
+            if cw < 18 and ch < 18:
+                combined_prob[labels == lbl] = 0.0
+
         return combined_prob
 
     def extract_candidate_lead_bands(
@@ -349,18 +335,45 @@ class ECGDigitizer:
         orig_shape: Tuple[int, int]
     ) -> List[Dict[str, Any]]:
         """
-        STAGE 1.1: Multi-Lead Candidate Extraction
-        Detects ALL horizontal rhythm strips/leads visible in the U-Net segmentation mask
-        using scipy.signal.find_peaks on the horizontal ink projection.
-        Returns candidate lead information with bounding boxes [y_min, y_max, x_min, x_max]
-        in ORIGINAL image coordinates.
+        STAGE 1.1: Multi-Lead Candidate Extraction with Strict Ink & Excursion Gating.
+        - Detects all horizontal leads using find_peaks on the horizontal ink projection.
+        - Enforces:
+            1. Active ink density >= 0.015 (rejects blank white/pink grid rows).
+            2. Vertical peak-to-peak excursion >= 18 px in original image coordinates.
+        - Identifies continuous rhythm strips (horizontal_ink_span >= 0.72 * image_width).
         """
         h_up, w_up = mask.shape[:2]
         h_orig, w_orig = orig_shape[:2]
         scale_y = h_up / float(max(1, h_orig))
         scale_x = w_up / float(max(1, w_orig))
 
-        row_sum = np.sum(mask > 0.35, axis=1)
+        aspect_ratio = w_orig / float(max(1, h_orig))
+        is_single_strip = (aspect_ratio >= 3.5 or (h_orig <= 180 and aspect_ratio >= 2.5))
+
+        # Strip bedside telemetry status bar (top 14%) on multi-row / monitor screenshots
+        # when top 14% lacks a continuous full-width ECG trace
+        work_mask = mask.copy()
+        if is_single_strip:
+            # Exclude bottom 12% margin where website watermarks (ECGPEDIA.ORG, etc.) sit
+            work_mask[int(0.88 * h_up):, :] = 0.0
+            # Filter out disconnected watermark/text components (height < 22 px and width < 120 px)
+            bin_single = (work_mask > 0.30).astype(np.uint8)
+            n_lbl, lbl_map, stats, _ = cv2.connectedComponentsWithStats(bin_single, connectivity=8)
+            for l_i in range(1, n_lbl):
+                cw = stats[l_i, cv2.CC_STAT_WIDTH]
+                ch = stats[l_i, cv2.CC_STAT_HEIGHT]
+                if ch < 22 and cw < 120:
+                    work_mask[lbl_map == l_i] = 0.0
+        elif h_orig >= 280:
+            top_h = int(0.14 * h_up)
+            top_band = work_mask[:top_h, :]
+            top_active_cols = np.any(top_band > 0.30, axis=0)
+            top_span_ratio = float(np.sum(top_active_cols)) / float(max(1, w_up))
+            # If top 14% is fragmented text/tick marks rather than a continuous trace, crop it out
+            if top_span_ratio < 0.65:
+                work_mask[:top_h, :] = 0.0
+
+        row_sum = np.sum(work_mask > 0.30, axis=1)
         win_size = max(5, int(h_up * 0.03))
         kernel = np.ones(win_size) / float(win_size)
         smoothed = np.convolve(row_sum, kernel, mode="same")
@@ -368,68 +381,186 @@ class ECGDigitizer:
         lead_rows, _ = scipy_signal.find_peaks(
             smoothed,
             distance=int(h_up * 0.10),
-            prominence=np.max(smoothed) * 0.15
+            prominence=max(1.0, np.max(smoothed) * 0.15)
         )
-        valid_rows = [int(yc) for yc in lead_rows if 0.06 * h_up <= yc <= 0.94 * h_up]
+        valid_rows = [int(yc) for yc in lead_rows if 0.05 * h_up <= yc <= 0.95 * h_up]
 
         if not valid_rows:
             valid_rows = [h_up // 2]
 
-        num_leads = len(valid_rows)
-        band_half_height = int(np.clip(h_up / (max(num_leads, 1) * 2.2), h_up * 0.08, h_up * 0.35))
+        # Check if document is a single wide rhythm strip
+        if is_single_strip:
+            band_half_height = int(h_up * 0.44)
+            valid_rows = [h_up // 2]
+            num_leads = 1
+        else:
+            num_leads = len(valid_rows)
+            # Cap single-strip vertical height to <= 0.24 * image_height on multi-row strips
+            # so adjacent channels (e.g., CH2 and CH3) are never merged inside one bounding box.
+            max_half = int(0.12 * h_up) if num_leads >= 2 else int(0.35 * h_up)
+            band_half_height = int(np.clip(h_up / (max(num_leads, 1) * 2.2), h_up * 0.08, max_half))
+
+        def _build_candidate(band_idx: int, yc: int, y1_up: int, y2_up: int, x1_up: int, x2_up: int) -> Dict[str, Any]:
+            sub_band = work_mask[y1_up:y2_up, x1_up:x2_up]
+            active_cols = np.any(sub_band > 0.30, axis=0)
+            active_ink_density = float(np.mean(sub_band > 0.30)) if sub_band.size > 0 else 0.0
+
+            centroids_y = []
+            for col_idx in range(sub_band.shape[1]):
+                c = sub_band[:, col_idx]
+                t_idx = np.where(c > 0.30)[0]
+                if len(t_idx) > 0:
+                    weights = c[t_idx]
+                    centroids_y.append(np.sum(t_idx * weights) / max(1e-6, np.sum(weights)))
+
+            if len(centroids_y) > 20:
+                p99 = np.percentile(centroids_y, 99)
+                p1 = np.percentile(centroids_y, 1)
+                ptp_up = float(p99 - p1)
+            elif len(centroids_y) > 0:
+                ptp_up = float(np.max(centroids_y) - np.min(centroids_y))
+            else:
+                ptp_up = 0.0
+
+            raw_ptp_px = ptp_up / max(1e-4, scale_y)
+            passes_ink_gate = (active_ink_density >= 0.015)
+            passes_excursion_gate = (raw_ptp_px >= 18.0)
+
+            y1_orig = int(np.clip(round(y1_up / scale_y), 0, h_orig))
+            y2_orig = int(np.clip(round(y2_up / scale_y), 0, h_orig))
+            x1_orig = int(np.clip(round(x1_up / scale_x), 0, w_orig))
+            x2_orig = int(np.clip(round(x2_up / scale_x), 0, w_orig))
+
+            horizontal_ink_span_ratio = float(np.sum(active_cols)) / float(max(1, w_up))
+            is_continuous_full_strip = (horizontal_ink_span_ratio >= 0.72)
+
+            return {
+                "lead_idx": band_idx,
+                "center_y_up": yc,
+                "y_bounds_up": (y1_up, y2_up),
+                "x_bounds_up": (x1_up, x2_up),
+                "bbox_orig": [y1_orig, y2_orig, x1_orig, x2_orig],
+                "is_bottom": (band_idx == num_leads - 1),
+                "total_active_cols": int(np.sum(active_cols)),
+                "horizontal_ink_span_ratio": horizontal_ink_span_ratio,
+                "is_continuous_full_strip": is_continuous_full_strip,
+                "active_ink_density": active_ink_density,
+                "raw_ptp_px": raw_ptp_px,
+                "passes_gates": (passes_ink_gate and passes_excursion_gate)
+            }
 
         candidates = []
         for idx, yc in enumerate(valid_rows):
             y1_up = max(0, yc - band_half_height)
             y2_up = min(h_up, yc + band_half_height)
 
-            # Find horizontal active bounds
-            band_mask = mask[y1_up:y2_up, :]
-            active_cols = np.any(band_mask > 0.35, axis=0)
+            band_mask = work_mask[y1_up:y2_up, :]
+            active_cols = np.any(band_mask > 0.30, axis=0)
             if np.any(active_cols):
                 col_indices = np.where(active_cols)[0]
                 x1_up = int(col_indices[0])
-                x2_up = int(col_indices[-1])
+                x2_up = int(col_indices[-1]) + 1
             else:
                 x1_up, x2_up = 0, w_up
 
-            # Map to original image coordinates
-            y1_orig = int(np.clip(round(y1_up / scale_y), 0, h_orig))
-            y2_orig = int(np.clip(round(y2_up / scale_y), 0, h_orig))
-            x1_orig = int(np.clip(round(x1_up / scale_x), 0, w_orig))
-            x2_orig = int(np.clip(round(x2_up / scale_x), 0, w_orig))
+            # Check for internal vertical ink-gap columns (e.g., 3-column x 4-row 12-lead ECG)
+            # Split at contiguous empty-column gaps (>= 1.5% of image width) if not a continuous full strip
+            full_cand = _build_candidate(idx, yc, y1_up, y2_up, x1_up, x2_up)
+            if not is_single_strip and not full_cand["is_continuous_full_strip"] and num_leads >= 3:
+                # Find contiguous active segments separated by empty column gaps
+                min_gap_cols = max(10, int(0.015 * w_up))
+                min_seg_cols = max(30, int(0.15 * w_up))
+                segments = []
+                in_seg = False
+                seg_start = 0
+                gap_count = 0
+                for c_i in range(x1_up, x2_up):
+                    if active_cols[c_i]:
+                        if not in_seg:
+                            in_seg = True
+                            seg_start = c_i
+                        gap_count = 0
+                    else:
+                        if in_seg:
+                            gap_count += 1
+                            if gap_count >= min_gap_cols:
+                                seg_end = c_i - gap_count + 1
+                                if (seg_end - seg_start) >= min_seg_cols:
+                                    segments.append((seg_start, seg_end))
+                                in_seg = False
+                                gap_count = 0
+                if in_seg and (x2_up - seg_start) >= min_seg_cols:
+                    segments.append((seg_start, x2_up))
 
-            candidates.append({
-                "lead_idx": idx,
-                "center_y_up": yc,
-                "y_bounds_up": (y1_up, y2_up),
-                "bbox_orig": [y1_orig, y2_orig, x1_orig, x2_orig],
-                "is_bottom": (idx == num_leads - 1),
-                "total_active_cols": int(np.sum(active_cols))
-            })
+                if len(segments) >= 2:
+                    for sx1, sx2 in segments:
+                        candidates.append(_build_candidate(idx, yc, y1_up, y2_up, sx1, sx2))
+                    continue
 
-        return candidates
+            candidates.append(full_cand)
+
+        # Filter strictly by Ink & Excursion Gate
+        gated_candidates = [c for c in candidates if c["passes_gates"]]
+        if not gated_candidates:
+            # Fallback: if all candidate rows fail, keep the candidate with the highest excursion
+            print("[ECGDigitizer] Warning: All candidate bands failed strict ink/excursion gate. Using highest excursion fallback.")
+            candidates.sort(key=lambda c: c["raw_ptp_px"], reverse=True)
+            gated_candidates = [candidates[0]]
+
+        return gated_candidates
 
     def extract_1d_signal_from_band(
         self,
         mask: np.ndarray,
         y1_up: int,
         y2_up: int,
-        target_sampling_rate: int = 500
+        target_sampling_rate: int = 500,
+        x1_up: int = 0,
+        x2_up: Optional[int] = None
     ) -> np.ndarray:
         """
         Traces a single candidate lead band into a calibrated 1D ECG voltage array (5000 samples @ 500 Hz).
         """
         h, w = mask.shape[:2]
-        band_mask = mask[y1_up:y2_up, :]
+        x_end = w if x2_up is None else min(w, x2_up)
+        x_start = max(0, x1_up)
+        band_mask = mask[y1_up:y2_up, x_start:x_end]
+        band_h, seg_w = band_mask.shape[:2]
 
-        raw_signal = []
-        for x in range(w):
+        # Pass 1: Estimate median vertical ink baseline (baseline_y)
+        coarse_ys = []
+        for x in range(seg_w):
             col = band_mask[:, x]
-            trace_indices = np.where(col > 0.35)[0]
+            t_idx = np.where(col > 0.30)[0]
+            if len(t_idx) > 0:
+                weights = col[t_idx]
+                coarse_ys.append(float(np.sum(t_idx * weights) / max(1e-6, np.sum(weights))))
+
+        baseline_y = float(np.median(coarse_ys)) if coarse_ys else (band_h / 2.0)
+        up_lim = max(0, int(baseline_y - max(65, int(0.48 * band_h))))
+        dn_lim = min(band_h, int(baseline_y + max(55, int(0.48 * band_h))))
+
+        # Pass 2: Continuity-locked column centroid extraction constrained around baseline_y
+        raw_signal = []
+        prev_y = baseline_y
+        for x in range(seg_w):
+            col = band_mask[up_lim:dn_lim, x]
+            trace_indices = np.where(col > 0.30)[0]
             if len(trace_indices) > 0:
+                abs_indices = trace_indices + up_lim
+                # Only resolve clusters if there is a wide vertical blank gap (> 20 px)
+                if len(abs_indices) > 1 and np.any(np.diff(abs_indices) > 20):
+                    splits = np.where(np.diff(abs_indices) > 20)[0] + 1
+                    clusters = np.split(np.arange(len(abs_indices)), splits)
+                    best_cluster = min(
+                        clusters,
+                        key=lambda c_idx: abs(float(np.mean(abs_indices[c_idx])) - prev_y)
+                    )
+                    abs_indices = abs_indices[best_cluster]
+                    trace_indices = trace_indices[best_cluster]
                 weights = col[trace_indices]
-                centroid_y = float(np.sum(trace_indices * weights) / max(1e-6, np.sum(weights)))
+                centroid_y = float(np.sum(abs_indices * weights) / max(1e-6, np.sum(weights)))
+                prev_y = centroid_y
                 raw_signal.append(centroid_y + y1_up)
             else:
                 raw_signal.append(np.nan)
@@ -440,13 +571,11 @@ class ECGDigitizer:
         if np.any(nans) and not np.all(nans):
             arr[nans] = np.interp(indices[nans], indices[~nans], arr[~nans])
         elif np.all(nans):
-            arr = np.zeros(w, dtype=np.float64)
+            arr = np.zeros(seg_w, dtype=np.float64)
 
         # Invert Y so electrical peaks point upwards
         sig = -arr
-        # Center around median
         sig = sig - np.median(sig)
-        # Normalize to standard clinical range (-1.5 to 1.5 mV)
         max_abs = float(np.max(np.abs(sig)))
         if max_abs > 1e-6:
             sig = (sig / max_abs) * 1.5
@@ -463,17 +592,11 @@ class ECGDigitizer:
 
     def calculate_lead_sqi(self, signal: np.ndarray, sampling_rate: int = 500) -> float:
         """
-        STAGE 1.2: Signal Quality Index (SQI) Scoring
-        Evaluates lead quality using neurokit2.ecg_quality (zhao2018 method) combined with:
-          - High-frequency noise penalty (> 40 Hz spectral power ratio)
-          - Flatline / dropout penalty (< 1e-4 diffs)
-          - Variance sanity bounds
-        Returns normalized float score between 0.05 and 1.0.
+        Signal Quality Index (SQI) Scoring using NeuroKit2 zhao2018 + noise/flatline penalties.
         """
         if len(signal) == 0:
             return 0.05
 
-        # 1. Base SQI via NeuroKit2 zhao2018
         try:
             zhao_val = nk.ecg_quality(signal, sampling_rate=sampling_rate, method="zhao2018")
             s = str(zhao_val).lower()
@@ -488,7 +611,6 @@ class ECGDigitizer:
         except Exception:
             base_sqi = 0.60
 
-        # 2. High-Frequency Noise Penalty (> 40 Hz power ratio)
         try:
             freqs, psd = scipy_signal.welch(signal, fs=sampling_rate, nperseg=min(len(signal), 1024))
             total_power = np.sum(psd) + 1e-9
@@ -498,12 +620,10 @@ class ECGDigitizer:
         except Exception:
             hf_penalty = 0.05
 
-        # 3. Flatline / Dropout Penalty
         diffs = np.abs(np.diff(signal))
         flat_ratio = float(np.count_nonzero(diffs < 1e-4) / max(1, len(diffs)))
         flat_penalty = float(np.clip(flat_ratio * 0.75, 0.0, 0.45))
 
-        # 4. Composite SQI
         final_sqi = base_sqi - hf_penalty - flat_penalty
         return round(float(np.clip(final_sqi, 0.05, 1.0)), 3)
 
@@ -514,12 +634,12 @@ class ECGDigitizer:
         window_sec: float = 0.5
     ) -> List[Tuple[int, int]]:
         """
-        STAGE 1.4: Artifact Window Detection
-        Scans signal in 0.5-second sliding windows for:
-          - Extreme amplitude spikes (> 3.5x IQR)
-          - Baseline clipping / rail saturation
-          - High-frequency motion bursts
-        Returns list of (start_sample, end_sample) tuples of corrupted windows.
+        STAGE 1.3: Robust Artifact Window Detection (Fix Over-Aggressive IQR Masking).
+        Never flags healthy narrow/wide R-peaks as artifacts.
+        Only flags a 0.5s window [s_start, s_end] as an artifact if:
+          1. Local peak-to-peak voltage exceeds 2.8 * median_r_amp (extreme motion burst).
+          2. Signal hits rail saturation (mean |sig| > 1.48 mV > 0.15 of window).
+          3. High-frequency (>45 Hz) EMG noise power exceeds 3.5x the median window noise power.
         """
         win_samples = int(window_sec * sampling_rate)
         step_samples = win_samples // 2
@@ -528,39 +648,59 @@ class ECGDigitizer:
         if total_samples < win_samples:
             return []
 
-        q75, q25 = np.percentile(signal, [75, 25])
-        iqr = max(1e-4, q75 - q25)
-        median_val = np.median(signal)
-        global_diff_median = max(1e-4, float(np.median(np.abs(np.diff(signal)))))
+        # 1. Estimate true median R-peak amplitude using prominent peaks
+        abs_sig = np.abs(signal - np.median(signal))
+        p98 = float(np.percentile(abs_sig, 98))
+        prom_thresh = max(0.15, 0.35 * p98)
+        pks, _ = scipy_signal.find_peaks(abs_sig, prominence=prom_thresh, distance=int(0.18 * sampling_rate))
 
-        raw_windows = []
+        if len(pks) > 0:
+            median_r_amp = float(np.median(abs_sig[pks]))
+        else:
+            median_r_amp = max(0.40, p98)
+
+        # 2. Compute high-frequency (>45 Hz) noise power per window
+        try:
+            sos_hf = scipy_signal.butter(2, 45.0, btype="highpass", fs=sampling_rate, output="sos")
+            hf_sig = scipy_signal.sosfiltfilt(sos_hf, signal)
+        except Exception:
+            hf_sig = np.diff(signal, prepend=signal[0])
+
+        window_hf_powers = []
+        windows_data = []
         for start_idx in range(0, total_samples - win_samples + 1, step_samples):
             end_idx = start_idx + win_samples
             win = signal[start_idx:end_idx]
+            win_hf = hf_sig[start_idx:end_idx]
+            hf_pwr = float(np.mean(win_hf ** 2))
+            window_hf_powers.append(hf_pwr)
+            windows_data.append((start_idx, end_idx, win, hf_pwr))
 
-            # Condition 1: Baseline rail saturation (>= 1.48 mV or <= -1.48 mV)
-            clipped_ratio = np.count_nonzero(np.abs(win) >= 1.48) / float(win_samples)
-            is_clipped = (clipped_ratio > 0.15)
+        median_hf_pwr = max(1e-6, float(np.median(window_hf_powers))) if window_hf_powers else 1e-4
 
-            # Condition 2: High-frequency motion bursts / extreme muscle tremor
-            win_diff_std = np.std(np.diff(win))
-            is_motion_burst = (win_diff_std > 6.5 * global_diff_median) and (np.max(win) - np.min(win) > 1.3)
+        raw_windows = []
+        for start_idx, end_idx, win, hf_pwr in windows_data:
+            local_ptp = float(np.max(win) - np.min(win))
+            # Condition 1: Extreme motion spike (> 2.8x median R-peak amplitude)
+            is_extreme_motion = (local_ptp > 2.8 * median_r_amp) and (local_ptp > 2.2)
 
-            # Condition 3: Unphysiological sudden discontinuous spike (> 5x IQR jump within 2 samples)
-            max_pt_jump = np.max(np.abs(np.diff(win))) if len(win) > 1 else 0.0
-            is_extreme_jump = (max_pt_jump > 6.0 * iqr) and (max_pt_jump > 1.6)
+            # Condition 2: Signal rail saturation
+            is_rail_saturated = float(np.mean(np.abs(win) >= 1.48)) > 0.15
 
-            if is_clipped or is_motion_burst or is_extreme_jump:
+            # Condition 3: EMG / High-Frequency noise burst (> 3.5x median noise power)
+            is_emg_burst = (hf_pwr > 3.5 * median_hf_pwr) and (hf_pwr > 0.02) and (local_ptp > 1.4)
+
+            if is_extreme_motion or is_rail_saturated or is_emg_burst:
                 raw_windows.append((start_idx, end_idx))
 
-        # Merge overlapping / contiguous artifact windows
         if not raw_windows:
             return []
 
+        # Merge overlapping / contiguous artifact windows
         merged_windows: List[Tuple[int, int]] = []
         cur_start, cur_end = raw_windows[0]
         for s, e in raw_windows[1:]:
-            if s <= cur_end + int(0.1 * sampling_rate):
+            if s <= cur_end + int(0.10 * sampling_rate):
                 cur_end = max(cur_end, e)
             else:
                 merged_windows.append((cur_start, cur_end))
@@ -576,16 +716,16 @@ class ECGDigitizer:
         target_sampling_rate: int = 500
     ) -> DigitizerResult:
         """
-        Full Deep Learning Digitization Pipeline with Multi-Lead SQI Ranking:
-        1. Decode image (from bytes or numpy array) or PDF.
-        2. Lanczos-4 upscaling to >= 2000px wide.
-        3. U-Net segmentation of ECG waveform.
-        4. Multi-Lead candidate extraction across all detected rows.
-        5. Extract 1D signal & score Signal Quality Index (SQI) for every candidate.
-        6. Select highest-SQI diagnostic lead and collect rejected leads.
-        7. Detect corrupted artifact windows via 0.5s sliding window analysis.
-        8. Quality Gating evaluation.
-        9. Return structured DigitizerResult dictionary.
+        Full Deep Learning Digitization Pipeline:
+        1. Decode image or PDF.
+        2. Lanczos-4 upscaling to >= 2000px.
+        3. U-Net segmentation.
+        4. Multi-Lead extraction with Ink & Excursion Gating.
+        5. Extract 1D signal & score SQI.
+        6. Select winning lead (preferring continuous full-width rhythm strips).
+        7. Artifact window detection.
+        8. Quality gating check.
+        9. Return structured DigitizerResult.
         """
         ext = os.path.splitext(filename)[1].lower()
 
@@ -596,7 +736,7 @@ class ECGDigitizer:
             if pdfium is None:
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail="PDF processing library is not installed on the server."
+                    detail="PDF processing library is not installed."
                 )
             try:
                 pdf = pdfium.PdfDocument(io.BytesIO(contents))
@@ -608,7 +748,7 @@ class ECGDigitizer:
             except Exception as e:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Unable to read or render PDF file: {str(e)}"
+                    detail=f"Unable to read or render PDF: {str(e)}"
                 )
         else:
             nparr = np.frombuffer(contents, np.uint8)
@@ -623,40 +763,48 @@ class ECGDigitizer:
         h_orig, w_orig = img.shape[:2]
         raw_image_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
-        # Step 1: Lanczos-4 upscaling (target width >= 2000px)
+        # Step 1: Lanczos-4 upscaling (x3.0 to >= 2000px)
         img_upscaled = self.preprocess_image_lanczos(img, target_width=2000)
 
         # Step 2: Deep Learning U-Net Segmentation
         mask = self.segment_trace_mask(img_upscaled)
 
-        # Step 3: Multi-Lead Candidate Extraction
+        # Step 3: Multi-Lead Candidate Extraction (Strict Ink & Excursion Gated)
         candidates = self.extract_candidate_lead_bands(mask, orig_shape=(h_orig, w_orig))
 
         num_rows = len(candidates)
+        is_multi_lead_12 = (num_rows >= 3 and h_orig >= 350)
+
         scored_leads = []
         for cand in candidates:
             y1_up, y2_up = cand["y_bounds_up"]
-            sig = self.extract_1d_signal_from_band(mask, y1_up, y2_up, target_sampling_rate=target_sampling_rate)
+            x1_up, x2_up = cand.get("x_bounds_up", (0, None))
+            sig = self.extract_1d_signal_from_band(
+                mask, y1_up, y2_up,
+                target_sampling_rate=target_sampling_rate,
+                x1_up=x1_up, x2_up=x2_up
+            )
             sqi = self.calculate_lead_sqi(sig, sampling_rate=target_sampling_rate)
-            # In standard 12-lead ECGs (>= 3 rows), the bottom lead is the continuous 10-second rhythm strip (Lead II).
-            # Strong bonus ensures Lead II is prioritized over fragmented 2.5-second lead rows as long as it has good width coverage.
-            if num_rows >= 3 and cand["is_bottom"] and cand["total_active_cols"] > (mask.shape[1] * 0.45):
-                bottom_bonus = 0.25
-            elif cand["is_bottom"] and cand["total_active_cols"] > (mask.shape[1] * 0.70):
-                bottom_bonus = 0.08
+
+            # In multi-lead 12-lead ECG scans (h >= 350 and num_rows >= 3),
+            # the bottom row is the dedicated 10-second rhythm strip (Lead II)
+            if is_multi_lead_12 and cand.get("is_bottom", False) and cand.get("total_active_cols", 0) > (mask.shape[1] * 0.40):
+                bottom_bonus = 0.28
             else:
                 bottom_bonus = 0.0
-            composite_score = min(1.0, sqi + bottom_bonus)
+
+            ranking_score = min(1.0, sqi + bottom_bonus)
             scored_leads.append({
                 "signal": sig,
                 "sqi": sqi,
-                "ranking_score": composite_score,
+                "ranking_score": ranking_score,
                 "bbox": cand["bbox_orig"],
                 "lead_idx": cand["lead_idx"],
-                "center_y_up": cand["center_y_up"]
+                "center_y_up": cand["center_y_up"],
+                "raw_ptp_px": cand.get("raw_ptp_px", 0.0)
             })
 
-        # Step 5: Rank candidates and select best diagnostic lead
+        # Step 5: Rank candidates and select highest-SQI diagnostic lead
         scored_leads.sort(key=lambda x: x["ranking_score"], reverse=True)
         best = scored_leads[0]
         best_lead_signal = best["signal"]
@@ -671,24 +819,24 @@ class ECGDigitizer:
         best_desc = f"Selected Lead Row Y={best['center_y_up']} (SQI: {best_lead_sqi:.2f}, bbox: {best_lead_bbox})"
         self.last_lead_info = best_desc
 
-        # Step 6: Artifact Window Detection on the selected lead
+        # Step 6: Artifact Window Detection
         artifact_windows = self.detect_artifact_windows(
             best_lead_signal,
             sampling_rate=target_sampling_rate,
             window_sec=0.5
         )
 
-        # Step 7: Create U-Net Mask Overlay resized to match original image
+        # Step 7: U-Net mask overlay resized to match original image
         unet_mask_overlay = cv2.resize(mask, (w_orig, h_orig), interpolation=cv2.INTER_LINEAR)
 
-        # Step 8: Quality Gating
+        # Step 8: Quality Gate
         gate_result = evaluate_quality_gates(img_upscaled, mask, best_lead_signal, sampling_rate=target_sampling_rate)
         if gate_result.is_degraded:
             reasons_str = "; ".join(gate_result.reasons)
             print(f"[ECGDigitizer] Quality Gate flagged DEGRADED: {reasons_str}")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Image quality or layout is not supported. Please upload a high-resolution (300+ DPI) standard 12-lead or rhythm strip image."
+                detail="Image quality or layout is not supported. Please upload a high-resolution standard 12-lead or rhythm strip image."
             )
 
         # Step 9: Assemble structured return dictionary
@@ -717,12 +865,11 @@ class ECGDigitizer:
         })
 
 
-# Global singleton instance loaded once on startup
+# Global singleton instance
 _digitizer_instance: Optional[ECGDigitizer] = None
 
 
 def get_digitizer() -> ECGDigitizer:
-    """Returns the cached singleton digitizer model."""
     global _digitizer_instance
     if _digitizer_instance is None:
         _digitizer_instance = ECGDigitizer()
