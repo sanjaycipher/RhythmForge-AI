@@ -43,4 +43,17 @@ export const generateRhythm = async (rhythmType = 'normal') => {
   return response.data;
 };
 
+export const analyzeBatchECG = async (files) => {
+  const formData = new FormData();
+  files.forEach((f) => formData.append('files', f));
+
+  const response = await apiClient.post('/api/analyze-batch', formData, {
+    timeout: 180000,
+    headers: {
+      'Content-Type': 'multipart/form-data',
+    },
+  });
+  return response.data;
+};
+
 export default apiClient;

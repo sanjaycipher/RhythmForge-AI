@@ -1,4 +1,4 @@
-﻿# Python & Virtual Environments
+# Python & Virtual Environments
 venv/
 **/venv/
 .venv/
@@ -30,4 +30,4 @@ ecg-backend/physionet_cache/
 
 # Large Models (>100MB)
 *.onnx
-ecg_model.onnx
+!ecg-backend/weights/se_resnet1d_ecg.onnx

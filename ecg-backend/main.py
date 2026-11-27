@@ -1,7 +1,8 @@
 import io
+import json
 import os
 from contextlib import asynccontextmanager
-from typing import List, Dict, Optional, Any, Tuple
+from typing import List, Dict, Optional, Any, Tuple, Union
 
 import cv2
 import numpy as np
@@ -17,6 +18,10 @@ from pydantic import BaseModel, Field
 
 import joblib
 try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None
+try:
     from xgboost import XGBClassifier
 except ImportError:
     XGBClassifier = None
@@ -24,6 +29,7 @@ except ImportError:
 from digitizer import ECGDigitizer, get_digitizer
 from visualizer import generate_diagnostic_preview
 from ml_features import extract_ecg_feature_vector
+from models_cnn1d import normalize_waveform_5000
 
 
 # =====================================================================
@@ -91,7 +97,7 @@ class DebugInfo(BaseModel):
 class RhythmAnalysisResponse(BaseModel):
     status: str
     primary_diagnosis: str
-    confidence_percent: int
+    confidence_percent: Union[float, int]
     severity: str  # "normal" | "warning" | "abnormal" | "critical"
     description: str
     metrics: Metrics
@@ -103,10 +109,35 @@ class RhythmAnalysisResponse(BaseModel):
     differential_diagnoses: Optional[List[DifferentialDiagnosis]] = None
     classification_engine: Optional[str] = "Hybrid XGBoost + ACC/AHA Guardrails"
     triggered_criteria: Optional[List[str]] = None
+    rule_based_diagnosis: Optional[str] = None
 
 
+_cnn1d_session = None
+_cnn1d_meta = None
 _xgb_model = None
 _xgb_meta = None
+
+
+def get_cnn1d_onnx_session() -> Tuple[Any, Any]:
+    global _cnn1d_session, _cnn1d_meta
+    if _cnn1d_session is not None and _cnn1d_meta is not None:
+        return _cnn1d_session, _cnn1d_meta
+    if ort is None:
+        return None, None
+    backend_dir = os.path.dirname(os.path.abspath(__file__))
+    onnx_path = os.path.join(backend_dir, "weights", "se_resnet1d_ecg.onnx")
+    meta_path = os.path.join(backend_dir, "weights", "se_resnet1d_meta.json")
+    if os.path.isfile(onnx_path) and os.path.isfile(meta_path):
+        try:
+            sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            _cnn1d_session = sess
+            _cnn1d_meta = meta
+            return _cnn1d_session, _cnn1d_meta
+        except Exception as e:
+            print(f"[SERVER STARTUP WARNING] Could not load SE-ResNet-1D ONNX model: {e}")
+    return None, None
 
 
 def get_xgb_classifier() -> Tuple[Any, Any]:
@@ -145,11 +176,15 @@ async def lifespan(app: FastAPI):
         print(f"[SERVER STARTUP ERROR] Could not preload digitizer: {str(e)}")
         app.state.digitizer = None
 
-    clf, meta = get_xgb_classifier()
-    if clf is not None:
-        print(f"[SERVER STARTUP] Hybrid XGBoost Arrhythmia Classifier loaded ({len(meta.get('class_names', []))} classes).")
+    cnn_sess, cnn_meta = get_cnn1d_onnx_session()
+    if cnn_sess is not None:
+        print(f"[SERVER STARTUP] SE-ResNet-1D ONNX Classifier loaded ({len(cnn_meta.get('class_names', []))} classes).")
     else:
-        print("[SERVER STARTUP] XGBoost weights not found; running in Deterministic Cardiology Guardrails mode.")
+        clf, meta = get_xgb_classifier()
+        if clf is not None:
+            print(f"[SERVER STARTUP] Fallback XGBoost Arrhythmia Classifier loaded ({len(meta.get('class_names', []))} classes).")
+        else:
+            print("[SERVER STARTUP] ML weights not found; running in Deterministic Cardiology Guardrails mode.")
     yield
     print("[SERVER SHUTDOWN] Cleaning up resources...")
 
@@ -416,13 +451,14 @@ def measure_qrs_duration_3tier(
     clean_signal: np.ndarray,
     rpeaks: np.ndarray,
     dwt_waves: Dict[str, Any],
-    sampling_rate: int = 500
+    sampling_rate: int = 500,
+    allow_wide_qs: bool = False
 ) -> Tuple[float, List[float]]:
     """
-    3-Tier Derivative QRS Duration Measurement around each R-peak (±120 ms window):
+    3-Tier Derivative QRS Duration Measurement around each R-peak (±95 ms window):
       Tier 1: DWT ECG_QRS_Onsets/ECG_R_Onsets to ECG_QRS_Offsets/ECG_R_Offsets (valid if 45 ms <= width <= 240 ms)
-      Tier 2: First-derivative slope boundary (|dV/dt| rising above and returning below 15% of peak local QRS slope)
-      Tier 3 (Mandatory Fallback): scipy.signal.peak_widths(|cleaned_signal|, rpeaks, rel_height=0.70, wlen=0.28s)
+      Tier 2: First-derivative slope boundary (|dV/dt| rising above and returning below 30% of peak local QRS slope)
+      Tier 3 (Mandatory Fallback): scipy.signal.peak_widths(|cleaned_signal|, rpeaks, rel_height=0.50, wlen=0.24s)
     Never returns 0 ms or NaN. Final median clamped to [50.0, 240.0] ms.
     """
     qrs_onsets = dwt_waves.get("ECG_QRS_Onsets") or dwt_waves.get("ECG_R_Onsets") or []
@@ -433,59 +469,68 @@ def measure_qrs_duration_3tier(
     beat_qrs_widths: List[float] = []
     abs_signal = np.abs(clean_signal)
     dv_dt = np.abs(np.gradient(clean_signal))
-    win_half = int(0.14 * sampling_rate)   # ±140 ms window
-    wlen_samples = int(0.28 * sampling_rate)
+    win_half = int(0.095 * sampling_rate)   # ±95 ms window
+    wlen_samples = int(0.24 * sampling_rate)
 
     for r in rpeaks:
         r = int(r)
         width_found = None
 
-        # Tier 1: DWT QRS Onsets to Offsets
-        matching_on = [on for on in qrs_onsets if not np.isnan(on) and 0 < (r - on) <= win_half]
-        matching_off = [off for off in qrs_offsets if not np.isnan(off) and 0 < (off - r) <= win_half]
-        if matching_on and matching_off:
-            t1_dur = (matching_off[0] - matching_on[-1]) / float(sampling_rate) * 1000.0
-            if 45.0 <= t1_dur <= 240.0:
-                width_found = t1_dur
+        # Tier 1 (Primary): First-derivative slope boundary (±95 ms window, 30% of peak local QRS slope)
+        lb = max(0, r - win_half)
+        rb = min(len(clean_signal), r + win_half + 1)
+        local_slope = dv_dt[lb:rb]
+        if len(local_slope) > 4:
+            peak_slope = float(np.max(local_slope))
+            slope_thresh = 0.30 * peak_slope
+            r_rel = r - lb
+            steep_win = int(0.035 * sampling_rate)
+            l_start_win = max(0, r_rel - steep_win)
+            left_idx = l_start_win + int(np.argmax(local_slope[l_start_win:r_rel + 1]))
+            while left_idx > 0 and local_slope[left_idx - 1] >= slope_thresh:
+                left_idx -= 1
 
-        # Cross-check Q-to-S trough-to-trough * 1.35 for wide ventricular complexes where DWT clips early
+            r_end_win = min(len(local_slope), r_rel + steep_win + 1)
+            right_idx = r_rel + int(np.argmax(local_slope[r_rel:r_end_win]))
+            while right_idx < len(local_slope) - 1 and local_slope[right_idx + 1] >= slope_thresh:
+                right_idx += 1
+            t2_dur = (right_idx - left_idx) / float(sampling_rate) * 1000.0
+            if 45.0 <= t2_dur <= 240.0:
+                width_found = t2_dur
+
+        # Tier 2 (Wide-Complex Q-S Cross-Check & DWT Fallback):
+        # For broad biphasic ventricular beats where derivative slope hits zero at S-trough (< 72 ms),
+        # use raw Q-to-S trough span when it confirms a wide complex (>= 125 ms).
         matching_q = [q for q in q_peaks if not np.isnan(q) and 0 < (r - q) <= int(0.12 * sampling_rate)]
         matching_s = [s for s in s_peaks if not np.isnan(s) and 0 < (s - r) <= int(0.12 * sampling_rate)]
-        if matching_q and matching_s:
-            qs_dur = (matching_s[0] - matching_q[-1]) * 1.35 / float(sampling_rate) * 1000.0
-            if 125.0 <= qs_dur <= 240.0 and (width_found is None or width_found < 120.0):
-                width_found = qs_dur
+        if allow_wide_qs:
+            if matching_q and matching_s:
+                qs_dur = (matching_s[0] - matching_q[-1]) / float(sampling_rate) * 1000.0
+                if 120.0 <= qs_dur <= 240.0 and (width_found is None or width_found < 115.0):
+                    width_found = qs_dur
+            if width_found is not None and width_found < 115.0:
+                dwt_win = int(0.14 * sampling_rate)
+                matching_on = [on for on in qrs_onsets if not np.isnan(on) and 0 < (r - on) <= dwt_win]
+                matching_off = [off for off in qrs_offsets if not np.isnan(off) and 0 < (off - r) <= dwt_win]
+                if matching_on and matching_off:
+                    t1_dur = (matching_off[0] - matching_on[-1]) / float(sampling_rate) * 1000.0
+                    if 125.0 <= t1_dur <= 220.0:
+                        width_found = t1_dur
 
-        # Tier 2: First-derivative slope boundary (walk outward from R-peak until |dV/dt| < 15% of peak local QRS slope)
         if width_found is None:
-            lb = max(0, r - win_half)
-            rb = min(len(clean_signal), r + win_half + 1)
-            local_slope = dv_dt[lb:rb]
-            if len(local_slope) > 4:
-                peak_slope = float(np.max(local_slope))
-                slope_thresh = 0.15 * peak_slope
-                r_rel = r - lb
-                steep_win = int(0.035 * sampling_rate)
-                # Start from steepest upstroke on the left and steepest downstroke on the right of R-apex
-                l_start_win = max(0, r_rel - steep_win)
-                left_idx = l_start_win + int(np.argmax(local_slope[l_start_win:r_rel + 1]))
-                while left_idx > 0 and local_slope[left_idx - 1] >= slope_thresh:
-                    left_idx -= 1
+            matching_on = [on for on in qrs_onsets if not np.isnan(on) and 0 < (r - on) <= win_half]
+            matching_off = [off for off in qrs_offsets if not np.isnan(off) and 0 < (off - r) <= win_half]
+            if matching_on and matching_off:
+                t1_dur = (matching_off[0] - matching_on[-1]) / float(sampling_rate) * 1000.0
+                if 45.0 <= t1_dur <= 240.0:
+                    width_found = t1_dur
 
-                r_end_win = min(len(local_slope), r_rel + steep_win + 1)
-                right_idx = r_rel + int(np.argmax(local_slope[r_rel:r_end_win]))
-                while right_idx < len(local_slope) - 1 and local_slope[right_idx + 1] >= slope_thresh:
-                    right_idx += 1
-                t2_dur = (right_idx - left_idx) / float(sampling_rate) * 1000.0
-                if 45.0 <= t2_dur <= 240.0:
-                    width_found = t2_dur
-
-        # Tier 3 (Mandatory Fallback & Wide-Complex Cross-Check): scipy.signal.peak_widths at 70% depth
+        # Tier 3 (Mandatory Fallback & Wide-Complex Cross-Check): scipy.signal.peak_widths at 50% FWHM
         try:
             widths_res = scipy_signal.peak_widths(
                 abs_signal,
                 [r],
-                rel_height=0.70,
+                rel_height=0.50,
                 wlen=wlen_samples
             )
             fwhm_samples = widths_res[0][0]
@@ -945,6 +990,23 @@ def compute_ecg_metrics_and_findings(
             beat_type=b_type
         ))
 
+    # If no conducted sinus P-waves are present, re-check wide Q-S trough span for biphasic ventricular complexes
+    if conducted_P_ratio < 0.35 and qrs_duration_ms < 115.0:
+        wide_qrs, wide_beats = measure_qrs_duration_3tier(
+            clean_signal,
+            valid_rpeaks,
+            dwt_waves,
+            sampling_rate=sampling_rate,
+            allow_wide_qs=True
+        )
+        if wide_qrs >= 120.0:
+            qrs_duration_ms = wide_qrs
+            qrs_width_ms = wide_qrs
+            beat_qrs_widths = wide_beats
+            for i, b in enumerate(beat_annotations):
+                if i < len(wide_beats):
+                    b.qrs_ms = wide_beats[i]
+
     # =====================================================================
     # 9. ACC/AHA Arrhythmia Decision Tree (Strict Textbook Priority Order)
     # =====================================================================
@@ -1151,19 +1213,23 @@ def compute_ecg_metrics_and_findings(
         supporting_findings.append(f"P-Wave Presence: {p_wave_presence*100:.0f}%")
 
     # =====================================================================
-    # 10. Hybrid PhysioNet-XGBoost ML Inference + Top-3 Differentials
+    # 10. SE-ResNet-1D ONNX Raw Waveform Inference + Top-3 Differentials
     # =====================================================================
     differential_diagnoses: List[Dict[str, Any]] = []
     ml_primary_class: Optional[str] = None
     ml_confidence: float = 0.0
     triggered_criteria: List[str] = []
+    classification_engine_label = "SE-ResNet-1D ONNX + ACC/AHA Guardrails"
 
-    xgb_model, xgb_meta = get_xgb_classifier()
-    if xgb_model is not None and xgb_meta is not None:
+    cnn_sess, cnn_meta = get_cnn1d_onnx_session()
+    if cnn_sess is not None and cnn_meta is not None:
         try:
-            feat_vec, _ = extract_ecg_feature_vector(clean_signal, sampling_rate=sampling_rate)
-            probs = xgb_model.predict_proba(feat_vec.reshape(1, -1))[0]
-            class_names = xgb_meta.get("class_names", [])
+            wf = normalize_waveform_5000(clean_signal, target_len=5000).reshape(1, 1, 5000)
+            input_name = cnn_sess.get_inputs()[0].name
+            logits = cnn_sess.run(None, {input_name: wf})[0][0]
+            exp_logits = np.exp(logits - np.max(logits))
+            probs = exp_logits / np.sum(exp_logits)
+            class_names = cnn_meta.get("class_names", [])
             if len(probs) == len(class_names):
                 top_indices = np.argsort(probs)[::-1][:3]
                 for idx in top_indices:
@@ -1174,148 +1240,124 @@ def compute_ecg_metrics_and_findings(
                 ml_primary_class = class_names[int(top_indices[0])]
                 ml_confidence = float(probs[int(top_indices[0])])
                 supporting_findings.append(
-                    f"ML Differential Consensus: {ml_primary_class} ({ml_confidence*100:.1f}%)"
+                    f"SE-ResNet-1D ONNX Consensus: {ml_primary_class} ({ml_confidence*100:.1f}%)"
                 )
         except Exception as e:
-            print(f"[ML INFERENCE WARNING] Falling back to deterministic guardrails: {e}")
+            print(f"[ONNX INFERENCE WARNING] Falling back: {e}")
+
+    if not differential_diagnoses:
+        xgb_model, xgb_meta = get_xgb_classifier()
+        if xgb_model is not None and xgb_meta is not None:
+            try:
+                classification_engine_label = "Hybrid XGBoost + ACC/AHA Guardrails"
+                feat_vec, _ = extract_ecg_feature_vector(clean_signal, sampling_rate=sampling_rate)
+                probs = xgb_model.predict_proba(feat_vec.reshape(1, -1))[0]
+                class_names = xgb_meta.get("class_names", [])
+                if len(probs) == len(class_names):
+                    top_indices = np.argsort(probs)[::-1][:3]
+                    for idx in top_indices:
+                        differential_diagnoses.append({
+                            "diagnosis": class_names[int(idx)],
+                            "probability": round(float(probs[int(idx)] * 100.0), 1),
+                        })
+                    ml_primary_class = class_names[int(top_indices[0])]
+                    ml_confidence = float(probs[int(top_indices[0])])
+                    supporting_findings.append(
+                        f"ML Differential Consensus: {ml_primary_class} ({ml_confidence*100:.1f}%)"
+                    )
+            except Exception as e:
+                print(f"[ML INFERENCE WARNING] Falling back to deterministic guardrails: {e}")
 
     # =====================================================================
-    # 11. Aggressive PhysioNet-XGBoost + Clean Criteria Fusion
+    # 11. Authoritative ML Differential Consensus Primary Decision
     # =====================================================================
-    ml_accepted = False
-    if ml_primary_class is not None and ml_confidence >= 0.68:
-        ml_cls = ml_primary_class
-        # Hard Physiological Sanity Bounds
-        if ml_cls == "Atrial Fibrillation (AFib)" and conducted_P_ratio < 0.35 and (cv_rr > 0.12 or rmssd > 0.085) and not is_atrial_flutter and not av_dissociation_detected:
-            ml_accepted = True
-            if pause_detected:
+    rule_based_diagnosis = primary_diagnosis
+    triggered_criteria.append(f"ACC/AHA Rule Context: {rule_based_diagnosis}")
+    triggered_criteria.append(f"HR = {heart_rate_bpm} bpm, QRS = {qrs_duration_ms} ms, PR = {pr_interval_ms} ms, CV_RR = {cv_rr:.3f}")
+    if pause_detected:
+        triggered_criteria.append(f"Max pause = {max_pause_sec} s (>= 2.0 s)")
+    if conducted_P_ratio < 0.35:
+        triggered_criteria.append(f"Absent/low sinus P-waves (ratio = {conducted_P_ratio*100:.0f}%)")
+    if av_dissociation_detected:
+        triggered_criteria.append(f"AV dissociation (res_P = {res_p_count}, P-P CV = {res_pp_cv:.2f}, PR std = {res_pr_std_ms:.1f} ms)")
+
+    def _ml_sanity_rejection_reason(diag_name: str) -> Optional[str]:
+        if diag_name == "Torsades de Pointes (TdP)":
+            if heart_rate_bpm < 145.0 or qrs_duration_ms < 120.0:
+                return f"Sanity gate rejected {diag_name} (HR={heart_rate_bpm} bpm, QRS={qrs_duration_ms} ms)"
+        elif diag_name == "Ventricular Tachycardia (VTach)":
+            if heart_rate_bpm < 100.0:
+                return f"Sanity gate rejected {diag_name} (HR={heart_rate_bpm} bpm < 100.0 bpm)"
+            if qrs_duration_ms < 118.0:
+                return f"Sanity gate rejected {diag_name} (narrow QRS={qrs_duration_ms} ms < 118.0 ms)"
+            if conducted_P_ratio >= 0.75 and (115.0 <= pr_interval_ms <= 205.0) and qrs_duration_ms < 130.0:
+                return (
+                    f"Sanity gate rejected {diag_name} "
+                    f"(1:1 sinus P-waves: ratio={conducted_P_ratio*100:.0f}%, PR={pr_interval_ms} ms, QRS={qrs_duration_ms} ms)"
+                )
+        elif diag_name == "1st-Degree AV Block":
+            if heart_rate_bpm > 120.0 or pr_interval_ms <= 200.0 or conducted_P_ratio < 0.50:
+                return f"Sanity gate rejected {diag_name} (HR={heart_rate_bpm} bpm, PR={pr_interval_ms} ms, P-ratio={conducted_P_ratio*100:.0f}%)"
+        elif diag_name == "Ventricular Fibrillation (VFib)":
+            if (not is_vfib) and (heart_rate_bpm < 120.0 or cv_rr < 0.15):
+                return f"Sanity gate rejected {diag_name} (organized rhythm: HR={heart_rate_bpm} bpm, CV_RR={cv_rr:.3f})"
+        elif diag_name == "SVT with Aberrancy":
+            if heart_rate_bpm < 105.0 or qrs_duration_ms < 118.0:
+                return f"Sanity gate rejected {diag_name} (HR={heart_rate_bpm} bpm, narrow QRS={qrs_duration_ms} ms)"
+        elif "SVT" in diag_name:
+            if heart_rate_bpm < 105.0:
+                return f"Sanity gate rejected {diag_name} (HR={heart_rate_bpm} bpm < 105.0 bpm)"
+        elif diag_name == "Atrial Fibrillation (AFib)":
+            if conducted_P_ratio >= 0.65 or (cv_rr <= 0.08 and rmssd <= 0.06):
+                return f"Sanity gate rejected {diag_name} (regular/sinus P-waves: P-ratio={conducted_P_ratio*100:.0f}%, CV_RR={cv_rr:.3f})"
+        elif diag_name == "Junctional Rhythm":
+            if qrs_duration_ms >= 130.0:
+                return f"Sanity gate rejected {diag_name} (wide QRS={qrs_duration_ms} ms >= 130.0 ms)"
+            if conducted_P_ratio >= 0.65 and pr_interval_ms >= 115.0:
+                return f"Sanity gate rejected {diag_name} (intact sinus P-waves: ratio={conducted_P_ratio*100:.0f}%, PR={pr_interval_ms} ms)"
+        elif diag_name in ("Normal Sinus Rhythm (NSR)", "Sinus Bradycardia", "Sinus Tachycardia"):
+            if conducted_P_ratio < 0.20:
+                return f"Sanity gate rejected {diag_name} (absent sinus P-waves: ratio={conducted_P_ratio*100:.0f}%)"
+        return None
+
+    if differential_diagnoses:
+        selected_ml = None
+        for idx, cand in enumerate(differential_diagnoses):
+            cand_name = str(cand["diagnosis"])
+            reject_reason = _ml_sanity_rejection_reason(cand_name)
+            if reject_reason is None:
+                selected_ml = cand
+                if idx > 0:
+                    triggered_criteria.insert(
+                        0,
+                        f"Promoted ML Differential #{idx + 1}: {cand_name} ({round(float(cand['probability']), 1)}%)"
+                    )
+                break
+            else:
+                triggered_criteria.insert(0, reject_reason)
+
+        if selected_ml is not None:
+            primary_diagnosis = str(selected_ml["diagnosis"])
+            confidence_percent = round(float(selected_ml["probability"]), 1)
+
+            if pause_detected and "Atrial Fibrillation" in primary_diagnosis:
                 primary_diagnosis = "Atrial Fibrillation with Significant Pause"
-                severity = "critical"
-                triggered_criteria.append(f"Max pause = {max_pause_sec} s (>= 2.0 s)")
-            elif heart_rate_bpm > 100.0:
-                primary_diagnosis = "Atrial Fibrillation (AFib with Rapid Ventricular Response)"
-                severity = "critical"
-            else:
-                primary_diagnosis = "Atrial Fibrillation (AFib)"
-                severity = "abnormal"
-            triggered_criteria.extend([f"XGBoost AFib ({ml_confidence*100:.1f}%)", f"Irregularly irregular R-R (CV_RR = {cv_rr:.2f})"])
-        elif ml_cls == "Ventricular Tachycardia (VTach)" and heart_rate_bpm > 100.0 and qrs_duration_ms >= 115.0:
-            ml_accepted = True
-            primary_diagnosis = "Ventricular Tachycardia (VTach)"
-            severity = "critical"
-            triggered_criteria.extend([f"XGBoost VTach ({ml_confidence*100:.1f}%)", f"HR = {heart_rate_bpm} bpm (> 100)", f"QRS = {qrs_duration_ms} ms (>= 115)"])
-        elif ml_cls in ("Supraventricular Tachycardia (SVT)", "SVT with Aberrancy") and heart_rate_bpm > 135.0 and cv_rr <= 0.15 and not pause_detected:
-            ml_accepted = True
-            if qrs_duration_ms >= 120.0 and vi_vt_ratio > 1.25:
-                primary_diagnosis = "SVT with Aberrancy"
-            else:
-                primary_diagnosis = "Supraventricular Tachycardia (SVT)"
-            severity = "critical"
-            triggered_criteria.extend([f"XGBoost {primary_diagnosis} ({ml_confidence*100:.1f}%)", f"HR = {heart_rate_bpm} bpm (> 135)", f"CV_RR = {cv_rr:.2f} (<= 0.15)"])
-        elif ml_cls == "Sinus Bradycardia" and heart_rate_bpm < 60.0 and not av_dissociation_detected and len(orphan_p_peaks) < 2 and not is_atrial_flutter:
-            ml_accepted = True
-            primary_diagnosis = "Sinus Bradycardia"
-            severity = "warning"
-            triggered_criteria.extend([f"XGBoost Sinus Bradycardia ({ml_confidence*100:.1f}%)", f"HR = {heart_rate_bpm} bpm (< 60)", "No AV dissociation"])
-        elif ml_cls == "Normal Sinus Rhythm (NSR)" and 58.0 <= heart_rate_bpm <= 102.0 and cv_rr <= 0.14 and pr_interval_ms <= 205.0:
-            ml_accepted = True
-            primary_diagnosis = "Normal Sinus Rhythm (NSR)"
-            severity = "normal"
-            triggered_criteria.extend([f"XGBoost NSR ({ml_confidence*100:.1f}%)", f"HR = {heart_rate_bpm} bpm (58-102)", f"PR = {pr_interval_ms} ms (<= 205)"])
-        elif ml_cls == "Sinus Tachycardia" and heart_rate_bpm > 100.0 and cv_rr <= 0.14 and qrs_duration_ms < 120.0:
-            ml_accepted = True
-            primary_diagnosis = "Sinus Tachycardia"
-            severity = "warning"
-            triggered_criteria.extend([f"XGBoost Sinus Tachycardia ({ml_confidence*100:.1f}%)", f"HR = {heart_rate_bpm} bpm (> 100)", f"QRS = {qrs_duration_ms} ms (< 120)"])
-        elif ml_cls == "1st-Degree AV Block" and pr_interval_ms > 205.0 and cv_rr <= 0.12 and heart_rate_bpm >= 55.0:
-            ml_accepted = True
-            primary_diagnosis = "1st-Degree AV Block"
-            severity = "warning"
-            triggered_criteria.extend([f"XGBoost 1st-Degree AVB ({ml_confidence*100:.1f}%)", f"PR = {pr_interval_ms} ms (> 205)", f"HR = {heart_rate_bpm} bpm (>= 55)"])
-        elif ml_cls == "2nd/3rd-Degree AV Block" and (len(orphan_p_peaks) >= 1 or (res_pp_cv < 0.16 and res_pr_std_ms > 45.0)):
-            ml_accepted = True
-            if av_dissociation_detected:
-                primary_diagnosis = "3rd-Degree (Complete) AV Block"
-                severity = "critical"
-            else:
-                primary_diagnosis = "2nd-Degree AV Block (Mobitz II)"
-                severity = "abnormal"
-            triggered_criteria.extend([f"XGBoost AV Block ({ml_confidence*100:.1f}%)", f"P-P CV = {res_pp_cv:.2f}", f"PR Std = {max(pr_std_ms, res_pr_std_ms):.1f} ms"])
-        elif ml_cls == "Atrial Flutter" and is_atrial_flutter:
-            ml_accepted = True
-            primary_diagnosis = "Atrial Flutter"
-            severity = "abnormal"
-            triggered_criteria.extend([f"XGBoost Atrial Flutter ({ml_confidence*100:.1f}%)", "Sawtooth F-waves verified"])
-        elif ml_cls == "Torsades de Pointes (TdP)" and is_torsades:
-            ml_accepted = True
-            primary_diagnosis = "Torsades de Pointes"
-            severity = "critical"
-            triggered_criteria.extend([f"XGBoost TdP ({ml_confidence*100:.1f}%)", f"HR = {heart_rate_bpm} bpm", f"QRS = {qrs_duration_ms} ms"])
-        elif ml_cls == "Ventricular Fibrillation (VFib)" and is_vfib:
-            ml_accepted = True
-            primary_diagnosis = "Ventricular Fibrillation (VFib)"
-            severity = "critical"
-            triggered_criteria.extend([f"XGBoost VFib ({ml_confidence*100:.1f}%)", f"3-10 Hz power = {vfib_band_power*100:.1f}%"])
-        elif ml_cls == "Junctional Rhythm" and 40.0 <= heart_rate_bpm <= 100.0 and qrs_duration_ms < 120.0 and conducted_P_ratio < 0.30:
-            ml_accepted = True
-            primary_diagnosis = "Junctional Rhythm"
-            severity = "abnormal"
-            triggered_criteria.extend([f"XGBoost Junctional ({ml_confidence*100:.1f}%)", f"HR = {heart_rate_bpm} bpm", f"P-ratio = {conducted_P_ratio*100:.0f}%"])
 
-    if ml_accepted:
-        confidence_percent = max(confidence_percent, int(round(ml_confidence * 100)))
-    else:
-        # Deterministic Fallback + Hard Physiological Guardrails
-        triggered_criteria.append(f"ACC/AHA Deterministic Rule: {primary_diagnosis}")
-        triggered_criteria.append(f"HR = {heart_rate_bpm} bpm, QRS = {qrs_duration_ms} ms, CV_RR = {cv_rr:.3f}")
-        if pause_detected:
-            triggered_criteria.append(f"Max pause = {max_pause_sec} s")
-        if conducted_P_ratio < 0.30:
-            triggered_criteria.append(f"Absent/low sinus P-waves (ratio = {conducted_P_ratio*100:.0f}%)")
-        if av_dissociation_detected:
-            triggered_criteria.append(f"AV dissociation (res_P = {res_p_count}, P-P CV = {res_pp_cv:.2f}, PR std = {res_pr_std_ms:.1f} ms)")
+            # Assign clinical severity for the authoritative ML diagnosis
+            diag_lower = primary_diagnosis.lower()
+            if any(k in diag_lower for k in ("ventricular", "torsades", "svt", "significant pause", "3rd-degree", "2nd/3rd")):
+                severity = "critical"
+            elif any(k in diag_lower for k in ("atrial fibrillation", "atrial flutter", "junctional", "2nd-degree")):
+                severity = "abnormal"
+            elif any(k in diag_lower for k in ("bradycardia", "tachycardia", "1st-degree")):
+                severity = "warning"
+            elif "normal sinus" in diag_lower:
+                severity = "normal"
 
-    # Hard Physiological Guardrails (Deterministic Override Layer)
-    # Guardrail 1 (Irregular R-R Lock): Prevent SVT or 1st-Degree AVB on irregularly irregular rhythms
-    if ((rr_std_dev > 0.095 or pause_detected) and cv_rr > 0.14) and any(
-        k in primary_diagnosis for k in ("Supraventricular Tachycardia (SVT)", "1st-Degree AV Block")
-    ):
-        if pause_detected and conducted_P_ratio >= 0.65:
-            primary_diagnosis = "Sinus Pause / Sinoatrial (SA) Exit Block"
-            severity = "abnormal"
-        elif pause_detected:
-            primary_diagnosis = "Atrial Fibrillation with Significant Pause"
-            severity = "critical"
-        elif heart_rate_bpm > 100.0:
-            primary_diagnosis = "Atrial Fibrillation (AFib with Rapid Ventricular Response)"
-            severity = "critical"
+            triggered_criteria.insert(0, f"ML Differential Consensus: {primary_diagnosis} ({confidence_percent}%)")
         else:
-            primary_diagnosis = "Atrial Fibrillation (AFib)"
-            severity = "abnormal"
-        confidence_percent = max(confidence_percent, 94)
-
-    # Guardrail 2 (QRS Width Lock): Prevent VTach on narrow QRS (<115ms) and pure SVT on wide slurred QRS
-    if "Ventricular Tachycardia" in primary_diagnosis and qrs_duration_ms < 115.0:
-        primary_diagnosis = "Supraventricular Tachycardia (SVT)" if heart_rate_bpm > 150.0 else "Sinus Tachycardia"
-    if primary_diagnosis == "Supraventricular Tachycardia (SVT)" and qrs_duration_ms >= 125.0 and vi_vt_ratio <= 1.15:
-        primary_diagnosis = "Ventricular Tachycardia (VTach)"
-        severity = "critical"
-
-    # Guardrail 3 (Rate Boundaries): Enforce strict HR bounds on Sinus Bradycardia, NSR, Sinus Tachycardia
-    if primary_diagnosis == "Sinus Bradycardia" and heart_rate_bpm >= 60.0:
-        primary_diagnosis = "Normal Sinus Rhythm (NSR)" if heart_rate_bpm <= 100.0 else "Sinus Tachycardia"
-    elif primary_diagnosis == "Sinus Tachycardia" and heart_rate_bpm <= 100.0:
-        primary_diagnosis = "Normal Sinus Rhythm (NSR)" if heart_rate_bpm >= 60.0 else "Sinus Bradycardia"
-    elif primary_diagnosis == "Normal Sinus Rhythm (NSR)" and (heart_rate_bpm < 60.0 or heart_rate_bpm > 100.0):
-        primary_diagnosis = "Sinus Bradycardia" if heart_rate_bpm < 60.0 else "Sinus Tachycardia"
-
-    # Guardrail 4 (AV Dissociation Lock): Enforce AV Block over Sinus Bradycardia when dissociation exists
-    if primary_diagnosis == "Sinus Bradycardia" and (
-        av_dissociation_detected or len(orphan_p_peaks) >= 2 or (num_p_peaks >= num_r_peaks + 2 and pr_std_ms > 45.0)
-    ):
-        primary_diagnosis = "3rd-Degree (Complete) AV Block"
-        severity = "critical"
-        confidence_percent = 96
+            primary_diagnosis = rule_based_diagnosis
+            triggered_criteria.insert(0, f"All top ML candidates failed physiological sanity bounds; using ACC/AHA class: {primary_diagnosis}")
 
     # Refine beat labels to match primary rhythm (e.g. AFib, Aberrant) without clutter
     if "Atrial Fibrillation" in primary_diagnosis:
@@ -1366,8 +1408,9 @@ def compute_ecg_metrics_and_findings(
         "num_pac_beats": num_pac,
         "num_orphan_p_peaks": len(orphan_p_peaks),
         "differential_diagnoses": differential_diagnoses,
-        "classification_engine": "Hybrid XGBoost + ACC/AHA Guardrails",
+        "classification_engine": classification_engine_label,
         "triggered_criteria": triggered_criteria,
+        "rule_based_diagnosis": rule_based_diagnosis,
     }
 
 
@@ -1443,7 +1486,45 @@ def generate_rhythm(
         differential_diagnoses=[DifferentialDiagnosis(**d) for d in results.get("differential_diagnoses", [])],
         classification_engine=results.get("classification_engine", "Hybrid XGBoost + ACC/AHA Guardrails"),
         triggered_criteria=results.get("triggered_criteria", []),
+        rule_based_diagnosis=results.get("rule_based_diagnosis"),
     )
+
+
+@app.post("/api/analyze-batch")
+async def analyze_batch(
+    files: List[UploadFile] = File(...)
+):
+    """
+    Processes multiple uploaded ECG strip images/PDFs in a single batch request.
+    Isolates per-file errors so one corrupt file never crashes remaining strips.
+    """
+    batch_results: List[Dict[str, Any]] = []
+    for upload in files:
+        fname = upload.filename or "unknown_strip"
+        try:
+            analysis = await analyze_image(upload)
+            batch_results.append({
+                "filename": fname,
+                "status": "success",
+                "analysis": analysis.model_dump() if hasattr(analysis, "model_dump") else analysis.dict(),
+            })
+        except HTTPException as he:
+            batch_results.append({
+                "filename": fname,
+                "status": "error",
+                "error": he.detail,
+            })
+        except Exception as e:
+            batch_results.append({
+                "filename": fname,
+                "status": "error",
+                "error": str(e),
+            })
+
+    return {
+        "total_processed": len(batch_results),
+        "results": batch_results,
+    }
 
 
 @app.post("/api/analyze-image", response_model=RhythmAnalysisResponse)
@@ -1579,7 +1660,45 @@ async def analyze_image(
         differential_diagnoses=[DifferentialDiagnosis(**d) for d in results.get("differential_diagnoses", [])],
         classification_engine=results.get("classification_engine", "Hybrid XGBoost + ACC/AHA Guardrails"),
         triggered_criteria=results.get("triggered_criteria", []),
+        rule_based_diagnosis=results.get("rule_based_diagnosis"),
     )
+
+
+@app.post("/api/analyze-batch")
+async def analyze_batch(
+    files: List[UploadFile] = File(...)
+):
+    """
+    Processes multiple uploaded ECG strip images/PDFs in a single batch request.
+    Isolates per-file errors so one corrupt file never crashes remaining strips.
+    """
+    batch_results: List[Dict[str, Any]] = []
+    for upload in files:
+        fname = upload.filename or "unknown_strip"
+        try:
+            analysis = await analyze_image(upload)
+            batch_results.append({
+                "filename": fname,
+                "status": "success",
+                "analysis": analysis.model_dump() if hasattr(analysis, "model_dump") else analysis.dict(),
+            })
+        except HTTPException as he:
+            batch_results.append({
+                "filename": fname,
+                "status": "error",
+                "error": he.detail,
+            })
+        except Exception as e:
+            batch_results.append({
+                "filename": fname,
+                "status": "error",
+                "error": str(e),
+            })
+
+    return {
+        "total_processed": len(batch_results),
+        "results": batch_results,
+    }
 
 
 @app.post("/api/analyze-ecg", response_model=RhythmAnalysisResponse)
@@ -1718,4 +1837,42 @@ async def analyze_ecg(
         differential_diagnoses=[DifferentialDiagnosis(**d) for d in results.get("differential_diagnoses", [])],
         classification_engine=results.get("classification_engine", "Hybrid XGBoost + ACC/AHA Guardrails"),
         triggered_criteria=results.get("triggered_criteria", []),
+        rule_based_diagnosis=results.get("rule_based_diagnosis"),
     )
+
+
+@app.post("/api/analyze-batch")
+async def analyze_batch(
+    files: List[UploadFile] = File(...)
+):
+    """
+    Processes multiple uploaded ECG strip images/PDFs in a single batch request.
+    Isolates per-file errors so one corrupt file never crashes remaining strips.
+    """
+    batch_results: List[Dict[str, Any]] = []
+    for upload in files:
+        fname = upload.filename or "unknown_strip"
+        try:
+            analysis = await analyze_image(upload)
+            batch_results.append({
+                "filename": fname,
+                "status": "success",
+                "analysis": analysis.model_dump() if hasattr(analysis, "model_dump") else analysis.dict(),
+            })
+        except HTTPException as he:
+            batch_results.append({
+                "filename": fname,
+                "status": "error",
+                "error": he.detail,
+            })
+        except Exception as e:
+            batch_results.append({
+                "filename": fname,
+                "status": "error",
+                "error": str(e),
+            })
+
+    return {
+        "total_processed": len(batch_results),
+        "results": batch_results,
+    }

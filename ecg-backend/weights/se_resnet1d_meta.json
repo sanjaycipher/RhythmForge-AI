@@ -1,0 +1,24 @@
+{
+  "architecture": "SE-ResNet-1D",
+  "class_names": [
+    "Normal Sinus Rhythm (NSR)",
+    "Sinus Bradycardia",
+    "Sinus Tachycardia",
+    "Atrial Fibrillation (AFib)",
+    "Atrial Flutter",
+    "Supraventricular Tachycardia (SVT)",
+    "SVT with Aberrancy",
+    "Ventricular Tachycardia (VTach)",
+    "Torsades de Pointes (TdP)",
+    "Ventricular Fibrillation (VFib)",
+    "1st-Degree AV Block",
+    "2nd/3rd-Degree AV Block",
+    "Junctional Rhythm"
+  ],
+  "num_classes": 13,
+  "input_length": 5000,
+  "sampling_rate": 500,
+  "val_accuracy": 0.9744,
+  "macro_f1": 0.9742,
+  "onnx_inference_ms": 10.89
+}
