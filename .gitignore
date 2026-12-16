@@ -14,7 +14,18 @@ ecg-frontend/node_modules/
 ecg-frontend/dist/
 **/dist/
 
-# Temporary Debug Outputs & OS Files
+# Temporary Debug Outputs & Root Test Clutter
+/*.png
+/*.jpg
+/*.jpeg
+/*.webp
+/*.csv
+/screenshot_*.png
+/debug_*.py
+/test_*.py
+/real_truth_test.py
+/run.js
+/labels_all71.json
 unet_direct_output.png
 debug_user_ecg_plot.png
 debug_user_mask.png
